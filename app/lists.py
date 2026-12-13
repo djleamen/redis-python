@@ -93,7 +93,7 @@ def cmd_lrange(parts: List[str]) -> str:
         items = lst[start: stop + 1]
         resp = f"*{len(items)}\r\n"
         for item in items:
-            resp += f"${len(item)}\r\n{item}\r\n"
+            resp += f"${len(item.encode())}\r\n{item}\r\n"
         return resp
 
 
@@ -145,11 +145,11 @@ def cmd_lpop(parts: List[str]):
             removed = [stored.list_value.pop(0) for _ in range(n)]
             resp = f"*{len(removed)}\r\n"
             for elem in removed:
-                resp += f"${len(elem)}\r\n{elem}\r\n"
+                resp += f"${len(elem.encode())}\r\n{elem}\r\n"
             return resp
         else:
             elem = stored.list_value.pop(0)
-            return f"${len(elem)}\r\n{elem}\r\n"
+            return f"${len(elem.encode())}\r\n{elem}\r\n"
 
 
 def _remove_blocked_client(key: str, blocked: BlockedClient) -> None:
@@ -190,7 +190,7 @@ def cmd_blpop(client: socket.socket, parts: List[str]) -> str:
             return _WRONGTYPE
         elif stored.list_value:
             elem = stored.list_value.pop(0)
-            return f"*2\r\n${len(key)}\r\n{key}\r\n${len(elem)}\r\n{elem}\r\n"
+            return f"*2\r\n${len(key.encode())}\r\n{key}\r\n${len(elem.encode())}\r\n{elem}\r\n"
         else:
             should_block = True
 
@@ -213,7 +213,7 @@ def cmd_blpop(client: socket.socket, parts: List[str]) -> str:
 
     if result:
         elem = result[0]
-        return f"*2\r\n${len(key)}\r\n{key}\r\n${len(elem)}\r\n{elem}\r\n"
+        return f"*2\r\n${len(key.encode())}\r\n{key}\r\n${len(elem.encode())}\r\n{elem}\r\n"
 
     _remove_blocked_client(key, blocked)
     return "*-1\r\n"

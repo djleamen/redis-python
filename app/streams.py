@@ -26,15 +26,15 @@ def build_stream_resp(stream_results: List) -> str:
     resp = [f"*{len(stream_results)}\r\n"]
     for key, entries in stream_results:
         resp.append("*2\r\n")
-        resp.append(f"${len(key)}\r\n{key}\r\n")
+        resp.append(f"${len(key.encode())}\r\n{key}\r\n")
         resp.append(f"*{len(entries)}\r\n")
         for entry in entries:
             resp.append("*2\r\n")
-            resp.append(f"${len(entry.id)}\r\n{entry.id}\r\n")
+            resp.append(f"${len(entry.id.encode())}\r\n{entry.id}\r\n")
             resp.append(f"*{len(entry.fields) * 2}\r\n")
             for fk, fv in entry.fields.items():
-                resp.append(f"${len(fk)}\r\n{fk}\r\n")
-                resp.append(f"${len(fv)}\r\n{fv}\r\n")
+                resp.append(f"${len(fk.encode())}\r\n{fk}\r\n")
+                resp.append(f"${len(fv.encode())}\r\n{fv}\r\n")
     return "".join(resp)
 
 
@@ -139,7 +139,7 @@ def _append_stream_entry(
             return _WRONGTYPE
 
     unblock_waiting_stream_readers(key)
-    return f"${len(entry_id)}\r\n{entry_id}\r\n"
+    return f"${len(entry_id.encode())}\r\n{entry_id}\r\n"
 
 
 def cmd_xadd(parts: List[str]) -> str:
@@ -309,9 +309,9 @@ def cmd_xrange(parts: List[str]) -> str:
     resp = [f"*{len(matches)}\r\n"]
     for entry in matches:
         resp.append("*2\r\n")
-        resp.append(f"${len(entry.id)}\r\n{entry.id}\r\n")
+        resp.append(f"${len(entry.id.encode())}\r\n{entry.id}\r\n")
         resp.append(f"*{len(entry.fields) * 2}\r\n")
         for fk, fv in entry.fields.items():
-            resp.append(f"${len(fk)}\r\n{fk}\r\n")
-            resp.append(f"${len(fv)}\r\n{fv}\r\n")
+            resp.append(f"${len(fk.encode())}\r\n{fk}\r\n")
+            resp.append(f"${len(fv.encode())}\r\n{fv}\r\n")
     return "".join(resp)

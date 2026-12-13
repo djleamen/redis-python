@@ -79,7 +79,7 @@ def _cmd_get(parts: List[str]) -> str:
             del state.data_store[key]
             return "$-1\r\n"
         if stored.value is not None:
-            return f"${len(stored.value)}\r\n{stored.value}\r\n"
+            return f"${len(stored.value.encode())}\r\n{stored.value}\r\n"
         return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
 
 
@@ -155,11 +155,11 @@ def _cmd_acl_getuser(parts: List[str]) -> str:
     flags = list(state.default_user_flags)
     resp = ["*4\r\n", "$5\r\nflags\r\n", f"*{len(flags)}\r\n"]
     for flag in flags:
-        resp.append(f"${len(flag)}\r\n{flag}\r\n")
+        resp.append(f"${len(flag.encode())}\r\n{flag}\r\n")
     resp.append("$9\r\npasswords\r\n")
     resp.append(f"*{len(state.default_user_passwords)}\r\n")
     for pw in state.default_user_passwords:
-        resp.append(f"${len(pw)}\r\n{pw}\r\n")
+        resp.append(f"${len(pw.encode())}\r\n{pw}\r\n")
     return "".join(resp)
 
 
@@ -276,7 +276,7 @@ def _cmd_zrange(parts: List[str]) -> str:
         result = stored.sorted_set[start: stop + 1]
         resp = [f"*{len(result)}\r\n"]
         for e in result:
-            resp.append(f"${len(e.member)}\r\n{e.member}\r\n")
+            resp.append(f"${len(e.member.encode())}\r\n{e.member}\r\n")
         return "".join(resp)
 
 
@@ -316,7 +316,7 @@ def _cmd_zscore(parts: List[str]) -> str:
         if entry is None:
             return "$-1\r\n"
         s = str(entry.score)
-        return f"${len(s)}\r\n{s}\r\n"
+        return f"${len(s.encode())}\r\n{s}\r\n"
 
 
 def _cmd_zrem(parts: List[str]) -> str:
@@ -387,7 +387,7 @@ def _cmd_geopos(parts: List[str]) -> str:
                 lon_s = format(dec_lon, ".17g")
                 lat_s = format(dec_lat, ".17g")
                 resp.append(
-                    f"*2\r\n${len(lon_s)}\r\n{lon_s}\r\n${len(lat_s)}\r\n{lat_s}\r\n"
+                    f"*2\r\n${len(lon_s.encode())}\r\n{lon_s}\r\n${len(lat_s.encode())}\r\n{lat_s}\r\n"
                 )
             else:
                 resp.append("*-1\r\n")
@@ -413,7 +413,7 @@ def _cmd_geodist(parts: List[str]) -> str:
     lon1, lat1 = decode_geohash(int(e1.score))
     lon2, lat2 = decode_geohash(int(e2.score))
     dist = format(geodist_meters(lat1, lon1, lat2, lon2), ".4f")
-    return f"${len(dist)}\r\n{dist}\r\n"
+    return f"${len(dist.encode())}\r\n{dist}\r\n"
 
 
 def _cmd_geosearch(parts: List[str]) -> str:
@@ -449,7 +449,7 @@ def _cmd_geosearch(parts: List[str]) -> str:
 
     resp = [f"*{len(matches)}\r\n"]
     for m in matches:
-        resp.append(f"${len(m)}\r\n{m}\r\n")
+        resp.append(f"${len(m.encode())}\r\n{m}\r\n")
     return "".join(resp)
 
 
@@ -459,7 +459,7 @@ def _cmd_ping(_parts: List[str]) -> str:
 
 def _cmd_echo(parts: List[str]) -> str:
     msg = parts[1]
-    return f"${len(msg)}\r\n{msg}\r\n"
+    return f"${len(msg.encode())}\r\n{msg}\r\n"
 
 
 _COMMAND_DISPATCH = {

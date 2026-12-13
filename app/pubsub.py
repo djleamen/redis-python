@@ -22,8 +22,8 @@ def cmd_publish(parts: List[str]) -> str:
             count = len(state.channel_subscribers[channel])
             msg = (
                 f"*3\r\n$7\r\nmessage\r\n"
-                f"${len(channel)}\r\n{channel}\r\n"
-                f"${len(message)}\r\n{message}\r\n"
+                f"${len(channel.encode())}\r\n{channel}\r\n"
+                f"${len(message.encode())}\r\n{message}\r\n"
             ).encode("utf-8")
             for sub in state.channel_subscribers[channel]:
                 try:
@@ -49,7 +49,7 @@ def cmd_subscribe(client: socket.socket, parts: List[str]) -> None:
             count = len(state.client_subscriptions[client])
             client.send(
                 f"*3\r\n$9\r\nsubscribe\r\n"
-                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
+                f"${len(channel.encode())}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
             )
 
 
@@ -72,7 +72,7 @@ def cmd_unsubscribe(client: socket.socket, parts: List[str]) -> bool:
             count = len(state.client_subscriptions.get(client, set()))
             client.send(
                 f"*3\r\n$11\r\nunsubscribe\r\n"
-                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
+                f"${len(channel.encode())}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
             )
         still_subscribed = bool(state.client_subscriptions.get(client))
         if not still_subscribed and client in state.client_subscriptions:
