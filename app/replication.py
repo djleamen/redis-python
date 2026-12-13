@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 
 from . import state
 from .models import StoredValue
-from .protocol import try_parse_resp_command
+from .protocol import parse_resp_command_bytes
 from .utils import get_current_time_ms
 
 _EMPTY_RDB_B64 = "UkVESVMwMDA5/2NhMOXkSGD0"
@@ -96,7 +96,7 @@ def process_replicated_command(
         offset_str = str(offset_before)
         ack = (
             f"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n"
-            f"${len(offset_str)}\r\n{offset_str}\r\n"
+            f"${len(offset_str.encode())}\r\n{offset_str}\r\n"
         )
         stream.send(ack.encode("utf-8"))
 
@@ -119,24 +119,25 @@ def process_replicated_command(
     state.replica_offset += command_length
 
 
-def process_buffered_commands(command_buffer: List[str], stream: socket.socket) -> None:
+def process_buffered_commands(command_buffer: List[bytes], stream: socket.socket) -> None:
     """
     Drain all complete RESP commands from the buffer and apply each one.
 
     :param command_buffer: Mutable list of partial/full RESP data chunks.
     :param stream: Master socket passed through to :func:`process_replicated_command`.
     """
-    buffered = "".join(command_buffer)
+    buffered = b"".join(command_buffer)
     processed = 0
 
     while True:
         remaining = buffered[processed:]
         if not remaining:
             break
-        parts, length = try_parse_resp_command(remaining)
-        if parts is None or length == 0:
+        parts, length = parse_resp_command_bytes(remaining)
+        if length == 0:
             break
-        process_replicated_command(parts, stream, length)
+        if parts is not None:
+            process_replicated_command(parts, stream, length)
         processed += length
 
     if processed:
@@ -149,7 +150,7 @@ def _do_handshake(sock: socket.socket, port_str: str) -> None:
         b"*1\r\n$4\r\nPING\r\n",
         (
             f"*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n"
-            f"${len(port_str)}\r\n{port_str}\r\n"
+            f"${len(port_str.encode())}\r\n{port_str}\r\n"
         ).encode(),
         b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n",
     ]:
@@ -221,9 +222,9 @@ def connect_to_master(host: str, master_port: int, replica_port: int) -> None:
 
         buf, rdb_data_end = _receive_rdb(sock, buf, text, end + 2)
 
-        command_buffer: List[str] = []
+        command_buffer: List[bytes] = []
         if len(buf) > rdb_data_end:
-            command_buffer.append(buf[rdb_data_end:].decode("utf-8", errors="ignore"))
+            command_buffer.append(buf[rdb_data_end:])
 
         if command_buffer and command_buffer[0]:
             process_buffered_commands(command_buffer, sock)
@@ -232,8 +233,8 @@ def connect_to_master(host: str, master_port: int, replica_port: int) -> None:
             data = sock.recv(4096)
             if not data:
                 break
-            command_buffer.append(data.decode("utf-8", errors="ignore"))
+            command_buffer.append(data)
             process_buffered_commands(command_buffer, sock)
 
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeDecodeError):
         pass

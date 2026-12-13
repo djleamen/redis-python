@@ -5,95 +5,49 @@ Utilities for parsing the Redis Serialization Protocol (RESP).
 from typing import List, Optional, Tuple
 
 
-def parse_resp_array(input_str: str) -> List[str]:
+def parse_resp_command_bytes(buf: bytes) -> Tuple[Optional[List[str]], int]:
     """
-    Parse a RESP array from a raw input string.
+    Take one complete RESP command off the front of a client's byte buffer.
 
-    :param input_str: Raw client data beginning with a RESP ``*`` line.
-    :returns: List of argument strings, or an empty list when the input is not
-        a valid RESP array.
+    Bulk strings are read by their declared byte length, so a value may hold
+    ``\\r\\n`` or multi-byte UTF-8 and a command may arrive split across
+    several ``recv`` calls or share one with the next command (pipelining).
+
+    :param buf: Bytes received from the client and not yet consumed.
+    :returns: ``(parts, consumed)``. ``consumed`` is ``0`` when the buffer does
+        not yet hold a whole command. ``parts`` is ``None`` for input that is
+        not a RESP array; that line is consumed and should be ignored.
     """
-    parts: List[str] = []
-    lines = input_str.split("\r\n")
-
-    if not lines or not lines[0].startswith("*"):
-        return parts
-
-    i = 1
-    while i < len(lines):
-        if lines[i].startswith("$"):
-            i += 1
-            if i < len(lines):
-                parts.append(lines[i])
-                i += 1
-        else:
-            i += 1
-
-    return parts
-
-
-def _parse_bulk_element(
-    lines: List[str], line_index: int
-) -> Tuple[str, int, int]:
-    """
-    Parse one bulk-string element from a split RESP line sequence.
-
-    :param lines: All lines from the raw data buffer split on ``\\r\\n``.
-    :param line_index: Index of the ``$<length>`` line for this element.
-    :returns: ``(value, next_line_index, bytes_consumed)``
-    :raises ValueError: When the element is incomplete or malformed.
-    """
-    if line_index >= len(lines):
-        raise ValueError
-    length_line = lines[line_index]
-    if not length_line.startswith("$"):
-        raise ValueError
-    bulk_length = int(length_line[1:])
-    line_index += 1
-    if line_index >= len(lines):
-        raise ValueError
-    value = lines[line_index]
-    if len(value) != bulk_length and (
-        line_index == len(lines) - 1
-        or (line_index == len(lines) - 2 and lines[line_index + 1] == "")
-    ):
-        raise ValueError
-    return value, line_index + 1, len(length_line) + 2 + len(value) + 2
-
-
-def try_parse_resp_command(data: str) -> Tuple[Optional[List[str]], int]:
-    """
-    Attempt to parse a single complete RESP command from buffered data.
-
-    :param data: Accumulated raw data string from the socket buffer.
-    :returns: ``(parsed_parts, bytes_consumed)``, or ``(None, 0)`` when no
-        complete command is available yet.
-    """
-    if not data or not data.startswith("*"):
+    if not buf:
         return None, 0
-
-    lines = data.split("\r\n")
-    if len(lines) < 2:
+    header_end = buf.find(b"\r\n")
+    if header_end == -1:
         return None, 0
-
+    if buf[:1] != b"*":
+        return None, header_end + 2
     try:
-        array_length = int(lines[0][1:])
+        count = int(buf[1:header_end])
     except ValueError:
-        return None, 0
-
+        return None, header_end + 2
+    pos = header_end + 2
     parts: List[str] = []
-    line_index = 1
-    bytes_consumed = len(lines[0]) + 2  # +2 for \r\n
-
-    try:
-        for _ in range(array_length):
-            value, line_index, extra = _parse_bulk_element(lines, line_index)
-            parts.append(value)
-            bytes_consumed += extra
-    except ValueError:
-        return None, 0
-
-    return parts, bytes_consumed
+    for _ in range(count):
+        length_end = buf.find(b"\r\n", pos)
+        if length_end == -1:
+            return None, 0
+        if buf[pos:pos + 1] != b"$":
+            return None, length_end + 2
+        try:
+            length = int(buf[pos + 1:length_end])
+        except ValueError:
+            return None, length_end + 2
+        start = length_end + 2
+        end = start + length
+        if len(buf) < end + 2:
+            return None, 0
+        parts.append(buf[start:end].decode("utf-8"))
+        pos = end + 2
+    return parts, pos
 
 
 def parse_stream_id(id_str: str, is_start: bool) -> Tuple[int, int]:

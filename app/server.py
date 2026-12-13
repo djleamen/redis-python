@@ -14,7 +14,7 @@ from . import state
 from .commands import execute_command
 from .lists import cmd_rpush, cmd_lpush, cmd_lrange, cmd_llen, cmd_lpop, cmd_blpop
 from .persistence import append_to_aof, replay_aof
-from .protocol import parse_resp_array
+from .protocol import parse_resp_command_bytes
 from .pubsub import cmd_publish, cmd_subscribe, cmd_unsubscribe
 from .rdb import load_rdb_file
 from .replication import (
@@ -160,7 +160,7 @@ def _handle_info(parts: List[str]) -> str:
                 f"master_replid:{state.REPLICATION_ID}\r\n"
                 f"master_repl_offset:{state.REPLICATION_OFFSET}"
             )
-        return f"${len(info)}\r\n{info}\r\n"
+        return f"${len(info.encode())}\r\n{info}\r\n"
     return "$0\r\n\r\n"
 
 
@@ -177,8 +177,8 @@ def _handle_config_get(parts: List[str]) -> str:
     value = _config_map.get(parameter)
     if value is not None:
         return (
-            f"*2\r\n${len(parameter)}\r\n{parameter}\r\n"
-            f"${len(value)}\r\n{value}\r\n"
+            f"*2\r\n${len(parameter.encode())}\r\n{parameter}\r\n"
+            f"${len(value.encode())}\r\n{value}\r\n"
         )
     return "*0\r\n"
 
@@ -193,7 +193,7 @@ def _handle_keys(parts: List[str]) -> str:
         ]
     response = f"*{len(matching)}\r\n"
     for k in matching:
-        response += f"${len(k)}\r\n{k}\r\n"
+        response += f"${len(k.encode())}\r\n{k}\r\n"
     return response
 
 
@@ -348,18 +348,16 @@ def _dispatch_command(ctx: "_ClientCtx", parts: List[str], input_str: str) -> st
     return "-ERR unknown command\r\n"
 
 
-def _process_client_message(ctx: "_ClientCtx", buf: bytes) -> bool:
+def _process_client_command(ctx: "_ClientCtx", parts: List[str], input_str: str) -> None:
     """
-    Parse and dispatch one message buffer from a client.
+    Dispatch one parsed command from a client and send the reply.
 
-    :returns: False if the connection should be closed, True otherwise.
+    :param parts: The command and its arguments.
+    :param input_str: The command exactly as the client sent it, for
+        propagation to replicas.
     """
-    if not buf:
-        return False
-    input_str = buf.decode("utf-8")
-    parts = parse_resp_array(input_str)
     if not parts:
-        return True
+        return
     command = parts[0].upper()
     if ctx.is_subscribed_mode and command not in _SUBSCRIBED_ALLOWED:
         ctx.client.send(
@@ -367,14 +365,13 @@ def _process_client_message(ctx: "_ClientCtx", buf: bytes) -> bool:
             f"(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed "
             f"in this context\r\n".encode("utf-8")
         )
-        return True
+        return
     if not ctx.is_authenticated and command not in {"AUTH", "HELLO", "QUIT", "RESET"}:
         ctx.client.send(b"-NOAUTH Authentication required.\r\n")
-        return True
+        return
     response = _dispatch_command(ctx, parts, input_str)
     if response and not ctx.is_replication_connection:
         ctx.client.send(response.encode("utf-8"))
-    return True
 
 
 def _cleanup_client(client: socket.socket, ctx: "_ClientCtx") -> None:
@@ -404,13 +401,24 @@ def handle_client(client: socket.socket) -> None:
     :param client: Connected client socket.
     """
     ctx = _ClientCtx(client=client)
+    # Bytes received but not yet run. A command can span several recv calls,
+    # and one recv can carry several commands (pipelining).
+    pending = b""
 
     while True:
         try:
-            buf = client.recv(1024)
-            if not _process_client_message(ctx, buf):
+            data = client.recv(4096)
+            if not data:
                 break
-        except OSError:
+            pending += data
+            while pending:
+                parts, consumed = parse_resp_command_bytes(pending)
+                if consumed == 0:
+                    break
+                raw, pending = pending[:consumed], pending[consumed:]
+                if parts:
+                    _process_client_command(ctx, parts, raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError):
             break
 
     _cleanup_client(client, ctx)

@@ -7,7 +7,7 @@ from typing import List
 
 from . import state
 from .commands import execute_command
-from .protocol import try_parse_resp_command
+from .protocol import parse_resp_command_bytes
 
 
 def append_to_aof(parts: List[str]) -> None:
@@ -20,10 +20,10 @@ def append_to_aof(parts: List[str]) -> None:
     """
     if state.aof_file_path is None:
         return
-    resp_parts = [f"*{len(parts)}\r\n"]
+    data = b"*%d\r\n" % len(parts)
     for part in parts:
-        resp_parts.append(f"${len(part)}\r\n{part}\r\n")
-    data = "".join(resp_parts).encode("utf-8")
+        encoded = part.encode("utf-8")
+        data += b"$%d\r\n%s\r\n" % (len(encoded), encoded)
     with open(state.aof_file_path, "ab") as f:
         f.write(data)
         if state.appendfsync.lower() == "always":
@@ -39,12 +39,15 @@ def replay_aof(path: str) -> None:
     """
     try:
         with open(path, "rb") as f:
-            raw = f.read().decode("utf-8", errors="replace")
+            raw = f.read()
     except OSError:
         return
     offset = 0
     while offset < len(raw):
-        cmd_parts, consumed = try_parse_resp_command(raw[offset:])
+        try:
+            cmd_parts, consumed = parse_resp_command_bytes(raw[offset:])
+        except UnicodeDecodeError:
+            break
         if consumed == 0:
             break
         offset += consumed
