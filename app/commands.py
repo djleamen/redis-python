@@ -112,6 +112,58 @@ def _cmd_incr(parts: List[str]) -> str:
             return "-ERR value is not an integer or out of range\r\n"
 
 
+_MAX_BIT_OFFSET = 2**32 - 1
+
+
+def _cmd_setbit(parts: List[str]) -> str:
+    """
+    Handle the SETBIT command.
+
+    Bitmaps are stored as ordinary string values, one character per byte
+    (code points 0-255). Offset 0 is the most significant bit of the first
+    byte. The string grows with zero bytes when the offset is past its end.
+
+    :param parts: Parsed RESP command tokens.
+    :returns: RESP integer holding the bit's previous value.
+    """
+    key = parts[1]
+    try:
+        offset = int(parts[2])
+    except ValueError:
+        offset = -1
+    if not 0 <= offset <= _MAX_BIT_OFFSET:
+        return "-ERR bit offset is not an integer or out of range\r\n"
+    if parts[3] not in ("0", "1"):
+        return "-ERR bit is not an integer or out of range\r\n"
+    bit = int(parts[3])
+
+    with state.data_store_lock:
+        stored = state.data_store.get(key)
+        if stored and stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
+            del state.data_store[key]
+            stored = None
+        current = "" if stored is None else stored.value
+        if current is None:
+            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+
+        data = bytearray(ord(c) & 0xFF for c in current)
+        byte_index, bit_shift = offset // 8, 7 - (offset % 8)
+        if byte_index >= len(data):
+            data.extend(b"\x00" * (byte_index + 1 - len(data)))
+
+        old_bit = (data[byte_index] >> bit_shift) & 1
+        if bit:
+            data[byte_index] |= 1 << bit_shift
+        else:
+            data[byte_index] &= ~(1 << bit_shift) & 0xFF
+
+        state.data_store[key] = StoredValue(
+            value=data.decode("latin-1"),
+            expiry_ms=stored.expiry_ms if stored else None,
+        )
+    return f":{old_bit}\r\n"
+
+
 def _cmd_auth(parts: List[str]) -> str:
     """
     Handle the AUTH command.
@@ -468,6 +520,7 @@ _COMMAND_DISPATCH = {
     "SET":       (_cmd_set,       3),
     "GET":       (_cmd_get,       2),
     "INCR":      (_cmd_incr,      2),
+    "SETBIT":    (_cmd_setbit,    4),
     "ZADD":      (_cmd_zadd,      4),
     "ZRANK":     (_cmd_zrank,     3),
     "ZRANGE":    (_cmd_zrange,    4),

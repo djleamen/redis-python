@@ -28,15 +28,15 @@ from .utils import get_current_time_ms, parse_args
 
 _WRONGTYPE = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
 _WRONGPASS = "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
-_WRITE_CMDS = {"SET", "INCR", "ZADD", "ZREM",
+_WRITE_CMDS = {"SET", "INCR", "SETBIT", "ZADD", "ZREM",
                "GEOADD", "XADD", "RPUSH", "LPUSH"}
 _EXECUTE_CMDS = {
-    "PING", "ECHO", "GET", "INCR",
+    "PING", "ECHO", "GET", "INCR", "SETBIT",
     "ACL",
     "ZADD", "ZRANK", "ZRANGE", "ZCARD", "ZSCORE", "ZREM",
     "GEOADD", "GEOPOS", "GEODIST", "GEOSEARCH",
 }
-_NOTIFY_CMDS = {"INCR", "ZADD", "ZREM", "GEOADD"}
+_NOTIFY_CMDS = {"INCR", "SETBIT", "ZADD", "ZREM", "GEOADD"}
 _SUBSCRIBED_ALLOWED = {
     "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE",
     "PUNSUBSCRIBE", "PING", "QUIT", "RESET",
