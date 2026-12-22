@@ -8,7 +8,7 @@ from the client handler.
 """
 
 import hashlib
-from typing import List
+from typing import List, Optional
 
 from . import state
 from .geo import decode_geohash, encode_geohash, geodist_meters
@@ -113,6 +113,16 @@ def _cmd_incr(parts: List[str]) -> str:
 
 
 _MAX_BIT_OFFSET = 2**32 - 1
+_BIT_OFFSET_ERR = "-ERR bit offset is not an integer or out of range\r\n"
+
+
+def _parse_bit_offset(raw: str) -> Optional[int]:
+    """Return the bit offset as an int, or None if it is invalid or out of range."""
+    try:
+        offset = int(raw)
+    except ValueError:
+        return None
+    return offset if 0 <= offset <= _MAX_BIT_OFFSET else None
 
 
 def _cmd_setbit(parts: List[str]) -> str:
@@ -127,12 +137,9 @@ def _cmd_setbit(parts: List[str]) -> str:
     :returns: RESP integer holding the bit's previous value.
     """
     key = parts[1]
-    try:
-        offset = int(parts[2])
-    except ValueError:
-        offset = -1
-    if not 0 <= offset <= _MAX_BIT_OFFSET:
-        return "-ERR bit offset is not an integer or out of range\r\n"
+    offset = _parse_bit_offset(parts[2])
+    if offset is None:
+        return _BIT_OFFSET_ERR
     if parts[3] not in ("0", "1"):
         return "-ERR bit is not an integer or out of range\r\n"
     bit = int(parts[3])
@@ -162,6 +169,36 @@ def _cmd_setbit(parts: List[str]) -> str:
             expiry_ms=stored.expiry_ms if stored else None,
         )
     return f":{old_bit}\r\n"
+
+
+def _cmd_getbit(parts: List[str]) -> str:
+    """
+    Handle the GETBIT command.
+
+    A missing key, or an offset past the end of the string, reads as 0.
+
+    :param parts: Parsed RESP command tokens.
+    :returns: RESP integer holding the bit at the offset.
+    """
+    key = parts[1]
+    offset = _parse_bit_offset(parts[2])
+    if offset is None:
+        return _BIT_OFFSET_ERR
+
+    with state.data_store_lock:
+        stored = state.data_store.get(key)
+        if stored and stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
+            del state.data_store[key]
+            stored = None
+        current = "" if stored is None else stored.value
+        if current is None:
+            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+
+    byte_index = offset // 8
+    if byte_index >= len(current):
+        return ":0\r\n"
+    bit = (ord(current[byte_index]) >> (7 - offset % 8)) & 1
+    return f":{bit}\r\n"
 
 
 def _cmd_auth(parts: List[str]) -> str:
@@ -521,6 +558,7 @@ _COMMAND_DISPATCH = {
     "GET":       (_cmd_get,       2),
     "INCR":      (_cmd_incr,      2),
     "SETBIT":    (_cmd_setbit,    4),
+    "GETBIT":    (_cmd_getbit,    3),
     "ZADD":      (_cmd_zadd,      4),
     "ZRANK":     (_cmd_zrank,     3),
     "ZRANGE":    (_cmd_zrange,    4),

@@ -31,7 +31,7 @@ _WRONGPASS = "-WRONGPASS invalid username-password pair or user is disabled.\r\n
 _WRITE_CMDS = {"SET", "INCR", "SETBIT", "ZADD", "ZREM",
                "GEOADD", "XADD", "RPUSH", "LPUSH"}
 _EXECUTE_CMDS = {
-    "PING", "ECHO", "GET", "INCR", "SETBIT",
+    "PING", "ECHO", "GET", "INCR", "SETBIT", "GETBIT",
     "ACL",
     "ZADD", "ZRANK", "ZRANGE", "ZCARD", "ZSCORE", "ZREM",
     "GEOADD", "GEOPOS", "GEODIST", "GEOSEARCH",
