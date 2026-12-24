@@ -8,12 +8,26 @@ from the client handler.
 """
 
 import hashlib
-from typing import List, Optional
+import math
+from typing import Dict, List, Optional
 
 from . import state
 from .geo import decode_geohash, encode_geohash, geodist_meters
-from .models import SortedSetEntry, StoredValue
+from .lists import cmd_blpop, cmd_llen, cmd_lpop, cmd_lpush, cmd_lrange, cmd_rpush
+from .models import SortedSet, StoredValue
+from .protocol import WIRE_ENCODING
+from .streams import cmd_xadd, cmd_xrange, cmd_xread
 from .utils import get_current_time_ms
+
+
+_WRONGTYPE = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+_ERR_SYNTAX = "-ERR syntax error\r\n"
+_ERR_NOT_INT = "-ERR value is not an integer or out of range\r\n"
+
+# SET option -> (unit in milliseconds, whether it is relative to now)
+_EXPIRY_OPTIONS = {
+    "EX": (1000, True), "PX": (1, True), "EXAT": (1000, False), "PXAT": (1, False),
+}
 
 
 def execute_command(parts: List[str]) -> str:
@@ -32,11 +46,16 @@ def execute_command(parts: List[str]) -> str:
     command = parts[0].upper()
     entry = _COMMAND_DISPATCH.get(command)
     if entry is None:
-        return "-ERR unknown command\r\n"
+        return f"-ERR unknown command '{_printable(parts[0])}'\r\n"
     handler, min_parts = entry
     if len(parts) < min_parts:
-        return "-ERR unknown command\r\n"
+        return f"-ERR wrong number of arguments for '{command.lower()}' command\r\n"
     return handler(parts)
+
+
+def _printable(token: str) -> str:
+    """Make a client-supplied token safe to embed in a one-line error reply."""
+    return "".join(c if " " <= c <= "~" else "?" for c in token[:128])
 
 
 def _cmd_set(parts: List[str]) -> str:
@@ -48,17 +67,30 @@ def _cmd_set(parts: List[str]) -> str:
     """
     key, value = parts[1], parts[2]
     expiry_ms = None
-    i = 3
-    while i < len(parts) - 1:
-        opt = parts[i].upper()
-        if opt == "PX":
-            expiry_ms = get_current_time_ms() + int(parts[i + 1])
-            break
-        elif opt == "EX":
-            expiry_ms = get_current_time_ms() + int(parts[i + 1]) * 1000
-            break
-        i += 1
+    condition = None
+    options = iter(parts[3:])
+    for option in options:
+        option = option.upper()
+        if option in _EXPIRY_OPTIONS and expiry_ms is None:
+            unit_ms, is_relative = _EXPIRY_OPTIONS[option]
+            amount = next(options, None)
+            if amount is None:
+                return _ERR_SYNTAX
+            try:
+                expiry_ms = int(amount) * unit_ms
+            except ValueError:
+                return _ERR_NOT_INT
+            if expiry_ms <= 0:
+                return "-ERR invalid expire time in 'set' command\r\n"
+            if is_relative:
+                expiry_ms += get_current_time_ms()
+        elif option in ("NX", "XX") and condition is None:
+            condition = option
+        else:
+            return _ERR_SYNTAX
     with state.data_store_lock:
+        if condition and (state.lookup(key) is None) != (condition == "NX"):
+            return "$-1\r\n"
         state.data_store[key] = StoredValue(value=value, expiry_ms=expiry_ms)
     return "+OK\r\n"
 
@@ -72,15 +104,12 @@ def _cmd_get(parts: List[str]) -> str:
     """
     key = parts[1]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
-            return "$-1\r\n"
-        if stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
-            del state.data_store[key]
             return "$-1\r\n"
         if stored.value is not None:
             return f"${len(stored.value)}\r\n{stored.value}\r\n"
-        return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+        return _WRONGTYPE
 
 
 def _cmd_incr(parts: List[str]) -> str:
@@ -92,16 +121,12 @@ def _cmd_incr(parts: List[str]) -> str:
     """
     key = parts[1]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             state.data_store[key] = StoredValue(value="1")
             return ":1\r\n"
-        if stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
-            del state.data_store[key]
-            state.data_store[key] = StoredValue(value="1")
-            return ":1\r\n"
         if stored.value is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+            return _WRONGTYPE
         try:
             new_val = int(stored.value) + 1
             state.data_store[key] = StoredValue(
@@ -109,7 +134,7 @@ def _cmd_incr(parts: List[str]) -> str:
             )
             return f":{new_val}\r\n"
         except ValueError:
-            return "-ERR value is not an integer or out of range\r\n"
+            return _ERR_NOT_INT
 
 
 _MAX_BIT_OFFSET = 2**32 - 1
@@ -145,13 +170,10 @@ def _cmd_setbit(parts: List[str]) -> str:
     bit = int(parts[3])
 
     with state.data_store_lock:
-        stored = state.data_store.get(key)
-        if stored and stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
-            del state.data_store[key]
-            stored = None
+        stored = state.lookup(key)
         current = "" if stored is None else stored.value
         if current is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+            return _WRONGTYPE
 
         data = bytearray(ord(c) & 0xFF for c in current)
         byte_index, bit_shift = offset // 8, 7 - (offset % 8)
@@ -186,13 +208,10 @@ def _cmd_getbit(parts: List[str]) -> str:
         return _BIT_OFFSET_ERR
 
     with state.data_store_lock:
-        stored = state.data_store.get(key)
-        if stored and stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
-            del state.data_store[key]
-            stored = None
+        stored = state.lookup(key)
         current = "" if stored is None else stored.value
         if current is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+            return _WRONGTYPE
 
     byte_index = offset // 8
     if byte_index >= len(current):
@@ -213,7 +232,7 @@ def _cmd_auth(parts: List[str]) -> str:
         return "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
     if "nopass" in state.default_user_flags:
         return "+OK\r\n"
-    pw_hash = hashlib.sha256(password.encode()).hexdigest()
+    pw_hash = hashlib.sha256(password.encode(WIRE_ENCODING)).hexdigest()
     if pw_hash in state.default_user_passwords:
         return "+OK\r\n"
     return "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
@@ -229,7 +248,7 @@ def _cmd_acl_setuser(parts: List[str]) -> str:
         return "-ERR unknown user\r\n"
     for rule in parts[3:]:
         if rule.startswith(">"):
-            pw_hash = hashlib.sha256(rule[1:].encode()).hexdigest()
+            pw_hash = hashlib.sha256(rule[1:].encode(WIRE_ENCODING)).hexdigest()
             if pw_hash not in state.default_user_passwords:
                 state.default_user_passwords.append(pw_hash)
             state.default_user_flags.discard("nopass")
@@ -271,29 +290,29 @@ def _cmd_acl(parts: List[str]) -> str:
     return handler(parts)
 
 
-def _upsert_sorted_set_entry(key: str, member: str, score: float) -> bool:
+def _add_to_sorted_set(key: str, scores: Dict[str, float]) -> str:
     """
-    Insert or update a sorted-set member.
+    Insert or update sorted-set members, creating the set if needed.
 
     :param key: The sorted-set key in the data store.
-    :param member: The member name to insert or update.
-    :param score: The floating-point score for the member.
-    :returns: ``True`` if the member was newly added, ``False`` if updated.
+    :param scores: Score of each member to insert or update.
+    :returns: RESP-encoded count of newly added members, or an error.
     """
-    stored = state.data_store.get(key)
-    if stored is None:
-        state.data_store[key] = StoredValue(
-            sorted_set=[SortedSetEntry(member=member, score=score)]
-        )
-        return True
-    existing = next((e for e in stored.sorted_set if e.member ==
-                    member), None)  # type: ignore[union-attr]
-    if existing:
-        stored.sorted_set.remove(existing)  # type: ignore[union-attr]
-    stored.sorted_set.append(SortedSetEntry(
-        member=member, score=score))  # type: ignore[union-attr]
-    stored.sorted_set.sort()  # type: ignore[union-attr]
-    return existing is None
+    with state.data_store_lock:
+        stored = state.lookup(key)
+        if stored is None:
+            stored = state.data_store[key] = StoredValue(sorted_set=SortedSet())
+        if stored.sorted_set is None:
+            return _WRONGTYPE
+        added = sum(stored.sorted_set.add(m, score) for m, score in scores.items())
+    return f":{added}\r\n"
+
+
+def _format_score(score: float) -> str:
+    """Format a score as Redis does: without a fraction when it is integral."""
+    if score.is_integer() and abs(score) < 1e17:
+        return str(int(score))
+    return repr(score)
 
 
 def _cmd_zadd(parts: List[str]) -> str:
@@ -303,17 +322,15 @@ def _cmd_zadd(parts: List[str]) -> str:
     :param parts: Parsed RESP command tokens.
     :returns: RESP-encoded response string.
     """
-    key = parts[1]
+    if len(parts) % 2:
+        return _ERR_SYNTAX
     try:
-        score, member = float(parts[2]), parts[3]
+        scores = {parts[i + 1]: float(parts[i]) for i in range(2, len(parts), 2)}
     except ValueError:
         return "-ERR value is not a valid float\r\n"
-    with state.data_store_lock:
-        stored = state.data_store.get(key)
-        if stored is not None and stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        added = _upsert_sorted_set_entry(key, member, score)
-    return f":{1 if added else 0}\r\n"
+    if any(math.isnan(score) for score in scores.values()):
+        return "-ERR value is not a valid float\r\n"
+    return _add_to_sorted_set(parts[1], scores)
 
 
 def _cmd_zrank(parts: List[str]) -> str:
@@ -325,15 +342,13 @@ def _cmd_zrank(parts: List[str]) -> str:
     """
     key, member = parts[1], parts[2]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return "$-1\r\n"
         if stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        for i, entry in enumerate(stored.sorted_set):
-            if entry.member == member:
-                return f":{i}\r\n"
-        return "$-1\r\n"
+            return _WRONGTYPE
+        rank = stored.sorted_set.rank(member)
+        return "$-1\r\n" if rank is None else f":{rank}\r\n"
 
 
 def _cmd_zrange(parts: List[str]) -> str:
@@ -347,25 +362,25 @@ def _cmd_zrange(parts: List[str]) -> str:
     try:
         start, stop = int(parts[2]), int(parts[3])
     except ValueError:
-        return "-ERR value is not an integer or out of range\r\n"
+        return _ERR_NOT_INT
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return "*0\r\n"
         if stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+            return _WRONGTYPE
         count = len(stored.sorted_set)
         if start < 0:
             start = max(0, count + start)
         if stop < 0:
-            stop = max(0, count + stop)
+            stop = count + stop
         if start >= count or start > stop:
             return "*0\r\n"
         stop = min(stop, count - 1)
-        result = stored.sorted_set[start: stop + 1]
+        result = stored.sorted_set.entries[start: stop + 1]
         resp = [f"*{len(result)}\r\n"]
-        for e in result:
-            resp.append(f"${len(e.member)}\r\n{e.member}\r\n")
+        for _, member in result:
+            resp.append(f"${len(member)}\r\n{member}\r\n")
         return "".join(resp)
 
 
@@ -378,11 +393,11 @@ def _cmd_zcard(parts: List[str]) -> str:
     """
     key = parts[1]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return ":0\r\n"
         if stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+            return _WRONGTYPE
         return f":{len(stored.sorted_set)}\r\n"
 
 
@@ -395,16 +410,15 @@ def _cmd_zscore(parts: List[str]) -> str:
     """
     key, member = parts[1], parts[2]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return "$-1\r\n"
         if stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        entry = next(
-            (e for e in stored.sorted_set if e.member == member), None)
-        if entry is None:
+            return _WRONGTYPE
+        score = stored.sorted_set.scores.get(member)
+        if score is None:
             return "$-1\r\n"
-        s = str(entry.score)
+        s = _format_score(score)
         return f"${len(s)}\r\n{s}\r\n"
 
 
@@ -415,19 +429,17 @@ def _cmd_zrem(parts: List[str]) -> str:
     :param parts: Parsed RESP command tokens.
     :returns: RESP-encoded response string.
     """
-    key, member = parts[1], parts[2]
+    key = parts[1]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return ":0\r\n"
         if stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        entry = next(
-            (e for e in stored.sorted_set if e.member == member), None)
-        if entry is None:
-            return ":0\r\n"
-        stored.sorted_set.remove(entry)
-        return ":1\r\n"
+            return _WRONGTYPE
+        removed = sum(stored.sorted_set.remove(member) for member in parts[2:])
+        if not stored.sorted_set:
+            del state.data_store[key]
+        return f":{removed}\r\n"
 
 
 def _cmd_geoadd(parts: List[str]) -> str:
@@ -437,23 +449,18 @@ def _cmd_geoadd(parts: List[str]) -> str:
     :param parts: Parsed RESP command tokens.
     :returns: RESP-encoded response string.
     """
-    try:
-        lon, lat = float(parts[2]), float(parts[3])
-    except ValueError:
-        return "-ERR invalid longitude,latitude pair\r\n"
-    if not (-180.0 <= lon <= 180.0):
-        return f"-ERR invalid longitude value {lon:.6f}\r\n"
-    if not (-85.05112878 <= lat <= 85.05112878):
-        return f"-ERR invalid latitude value {lat:.6f}\r\n"
-
-    key, member = parts[1], parts[4]
-    score = float(encode_geohash(lon, lat))
-    with state.data_store_lock:
-        stored = state.data_store.get(key)
-        if stored is not None and stored.sorted_set is None:
-            return "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-        added = _upsert_sorted_set_entry(key, member, score)
-    return f":{1 if added else 0}\r\n"
+    if len(parts) % 3 != 2:
+        return _ERR_SYNTAX
+    scores = {}
+    for i in range(2, len(parts), 3):
+        try:
+            lon, lat = float(parts[i]), float(parts[i + 1])
+        except ValueError:
+            return "-ERR value is not a valid float\r\n"
+        if not (-180.0 <= lon <= 180.0 and -85.05112878 <= lat <= 85.05112878):
+            return f"-ERR invalid longitude,latitude pair {lon:.6f},{lat:.6f}\r\n"
+        scores[parts[i + 2]] = float(encode_geohash(lon, lat))
+    return _add_to_sorted_set(parts[1], scores)
 
 
 def _cmd_geopos(parts: List[str]) -> str:
@@ -466,13 +473,12 @@ def _cmd_geopos(parts: List[str]) -> str:
     key = parts[1]
     resp = [f"*{len(parts) - 2}\r\n"]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         ss = stored.sorted_set if stored else None
         for member in parts[2:]:
-            entry = next((e for e in ss if e.member == member),
-                         None) if ss else None
-            if entry:
-                dec_lon, dec_lat = decode_geohash(int(entry.score))
+            score = ss.scores.get(member) if ss else None
+            if score is not None:
+                dec_lon, dec_lat = decode_geohash(int(score))
                 lon_s = format(dec_lon, ".17g")
                 lat_s = format(dec_lat, ".17g")
                 resp.append(
@@ -492,15 +498,15 @@ def _cmd_geodist(parts: List[str]) -> str:
     """
     key, m1, m2 = parts[1], parts[2], parts[3]
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None or stored.sorted_set is None:
             return "$-1\r\n"
-        e1 = next((e for e in stored.sorted_set if e.member == m1), None)
-        e2 = next((e for e in stored.sorted_set if e.member == m2), None)
-    if e1 is None or e2 is None:
+        score1 = stored.sorted_set.scores.get(m1)
+        score2 = stored.sorted_set.scores.get(m2)
+    if score1 is None or score2 is None:
         return "$-1\r\n"
-    lon1, lat1 = decode_geohash(int(e1.score))
-    lon2, lat2 = decode_geohash(int(e2.score))
+    lon1, lat1 = decode_geohash(int(score1))
+    lon2, lat2 = decode_geohash(int(score2))
     dist = format(geodist_meters(lat1, lon1, lat2, lon2), ".4f")
     return f"${len(dist)}\r\n{dist}\r\n"
 
@@ -527,14 +533,14 @@ def _cmd_geosearch(parts: List[str]) -> str:
     key = parts[1]
 
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None or stored.sorted_set is None:
             return "*0\r\n"
         matches = []
-        for e in stored.sorted_set:
-            member_lon, member_lat = decode_geohash(int(e.score))
+        for score, member in stored.sorted_set.entries:
+            member_lon, member_lat = decode_geohash(int(score))
             if geodist_meters(center_lat, center_lon, member_lat, member_lon) <= radius_m:
-                matches.append(e.member)
+                matches.append(member)
 
     resp = [f"*{len(matches)}\r\n"]
     for m in matches:
@@ -549,6 +555,26 @@ def _cmd_ping(_parts: List[str]) -> str:
 def _cmd_echo(parts: List[str]) -> str:
     msg = parts[1]
     return f"${len(msg)}\r\n{msg}\r\n"
+
+
+def _cmd_type(parts: List[str]) -> str:
+    """
+    Handle the TYPE command.
+
+    :param parts: Parsed RESP command tokens.
+    :returns: RESP simple string naming the type of value held at the key.
+    """
+    with state.data_store_lock:
+        stored = state.lookup(parts[1])
+        if stored is None:
+            return "+none\r\n"
+        if stored.list_value is not None:
+            return "+list\r\n"
+        if stored.stream is not None:
+            return "+stream\r\n"
+        if stored.sorted_set is not None:
+            return "+zset\r\n"
+        return "+string\r\n"
 
 
 _COMMAND_DISPATCH = {
@@ -569,6 +595,16 @@ _COMMAND_DISPATCH = {
     "GEOPOS":    (_cmd_geopos,    3),
     "GEODIST":   (_cmd_geodist,   4),
     "GEOSEARCH": (_cmd_geosearch, 8),
+    "TYPE":      (_cmd_type,      2),
+    "RPUSH":     (cmd_rpush,      3),
+    "LPUSH":     (cmd_lpush,      3),
+    "LRANGE":    (cmd_lrange,     4),
+    "LLEN":      (cmd_llen,       2),
+    "LPOP":      (cmd_lpop,       2),
+    "BLPOP":     (cmd_blpop,      3),
+    "XADD":      (cmd_xadd,       5),
+    "XREAD":     (cmd_xread,      4),
+    "XRANGE":    (cmd_xrange,     4),
     "AUTH":      (_cmd_auth,      3),
     "ACL":       (_cmd_acl,       2),
 }

@@ -4,10 +4,12 @@ RDB persistence: parsing and loading Redis binary dump files.
 
 import os
 import struct
+import sys
 from typing import Tuple
 
 from . import state
 from .models import StoredValue
+from .protocol import WIRE_ENCODING
 
 
 def read_length(data: bytes, offset: int) -> Tuple[int, int]:
@@ -37,6 +39,32 @@ def read_length(data: bytes, offset: int) -> Tuple[int, int]:
         return first_byte & 0x3F, 1
 
 
+def _lzf_decompress(data: bytes, expected_length: int) -> bytes:
+    """Decompress an LZF block, the format Redis uses for strings over 20 bytes."""
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        control = data[i]
+        i += 1
+        if control < 32:  # literal run
+            out += data[i : i + control + 1]
+            i += control + 1
+            continue
+        length = control >> 5  # back-reference
+        if length == 7:
+            length += data[i]
+            i += 1
+        start = len(out) - (((control & 0x1F) << 8) | data[i]) - 1
+        i += 1
+        if start < 0:
+            raise ValueError("corrupt LZF data")
+        for j in range(start, start + length + 2):  # may overlap its own output
+            out.append(out[j])
+    if len(out) != expected_length:
+        raise ValueError("corrupt LZF data")
+    return bytes(out)
+
+
 def read_string(data: bytes, offset: int) -> Tuple[str, int]:
     """
     Decode a length-prefixed or integer-encoded string from an RDB buffer.
@@ -57,92 +85,71 @@ def read_string(data: bytes, offset: int) -> Tuple[str, int]:
             return str(struct.unpack("<h", data[offset + 1 : offset + 3])[0]), 3
         elif encoding_type == 2:
             return str(struct.unpack("<i", data[offset + 1 : offset + 5])[0]), 5
+        elif encoding_type == 3:
+            compressed_length, n1 = read_length(data, offset + 1)
+            original_length, n2 = read_length(data, offset + 1 + n1)
+            start = offset + 1 + n1 + n2
+            end = start + compressed_length
+            raw = _lzf_decompress(data[start:end], original_length)
+            return raw.decode(WIRE_ENCODING), end - offset
+        raise ValueError(f"unknown RDB string encoding {encoding_type}")
 
-    string = data[offset + length_bytes : offset + length_bytes + length].decode("utf-8")
+    string = data[offset + length_bytes : offset + length_bytes + length].decode(WIRE_ENCODING)
     return string, length_bytes + length
-
-
-def _handle_plain_value(data: bytes, offset: int, opcode: int) -> Tuple[int, bool]:
-    key, kb = read_string(data, offset)
-    offset += kb
-    if opcode != 0:
-        return offset, True
-    value, vb = read_string(data, offset)
-    offset += vb
-    with state.data_store_lock:
-        state.data_store[key] = StoredValue(value=value)
-    return offset, False
 
 
 def load_rdb_file(file_path: str) -> None:
     """
     Populate the global data store from an RDB file.
 
-    Silently returns when the file does not exist or cannot be parsed.
+    Only string values are supported. Loading stops with a warning at the first
+    value of another type, or at corrupt data; keys read before it are kept.
 
     :param file_path: Absolute path to the RDB dump file.
     """
     if not os.path.exists(file_path):
         return
-
     try:
         with open(file_path, "rb") as f:
-            data = f.read()
+            _load_rdb(f.read())
+    except (OSError, struct.error, ValueError, IndexError) as exc:
+        print(f"Warning: stopped loading {file_path}: {exc}", file=sys.stderr)
 
-        if data[:5].decode("ascii") != "REDIS":
+
+def _load_rdb(data: bytes) -> None:
+    if data[:5] != b"REDIS":
+        raise ValueError("not an RDB file")
+
+    offset = 9  # skip 5-byte magic + 4-byte version string
+    expiry_ms = None
+
+    while offset < len(data):
+        opcode = data[offset]
+        offset += 1
+
+        if opcode == 0xFF:  # end of file
             return
-
-        offset = 9  # skip 5-byte magic + 4-byte version string
-
-        while offset < len(data):
-            opcode = data[offset]
-            offset += 1
-
-            if opcode == 0xFF:
-                break
-
-            elif opcode == 0xFE:
-                _, br = read_length(data, offset)
-                offset += br
-
-            elif opcode == 0xFD:
-                expiry_ms = struct.unpack("<I", data[offset : offset + 4])[0] * 1000
-                offset += 4
-                offset += 1  # value type byte
-                key, kb = read_string(data, offset)
-                offset += kb
-                value, vb = read_string(data, offset)
-                offset += vb
-                with state.data_store_lock:
-                    state.data_store[key] = StoredValue(value=value, expiry_ms=expiry_ms)
-
-            elif opcode == 0xFC:
-                expiry_ms = struct.unpack("<Q", data[offset : offset + 8])[0]
-                offset += 8
-                offset += 1  # value type byte
-                key, kb = read_string(data, offset)
-                offset += kb
-                value, vb = read_string(data, offset)
-                offset += vb
-                with state.data_store_lock:
-                    state.data_store[key] = StoredValue(value=value, expiry_ms=expiry_ms)
-
-            elif opcode == 0xFB:
-                _, br1 = read_length(data, offset)
-                offset += br1
-                _, br2 = read_length(data, offset)
-                offset += br2
-
-            elif opcode == 0xFA:
-                _, kb = read_string(data, offset)
-                offset += kb
-                _, vb = read_string(data, offset)
-                offset += vb
-
-            else:
-                offset, should_break = _handle_plain_value(data, offset, opcode)
-                if should_break:
-                    break
-
-    except (IOError, struct.error, ValueError):
-        pass
+        if opcode == 0xFE:  # database selector
+            offset += read_length(data, offset)[1]
+        elif opcode == 0xFD:  # expiry of the next key, in seconds
+            expiry_ms = struct.unpack("<I", data[offset : offset + 4])[0] * 1000
+            offset += 4
+        elif opcode == 0xFC:  # expiry of the next key, in milliseconds
+            expiry_ms = struct.unpack("<Q", data[offset : offset + 8])[0]
+            offset += 8
+        elif opcode == 0xFB:  # hash table sizes
+            offset += read_length(data, offset)[1]
+            offset += read_length(data, offset)[1]
+        elif opcode == 0xFA:  # auxiliary metadata
+            offset += read_string(data, offset)[1]
+            offset += read_string(data, offset)[1]
+        elif opcode == 0:  # string value
+            key, consumed = read_string(data, offset)
+            offset += consumed
+            value, consumed = read_string(data, offset)
+            offset += consumed
+            with state.data_store_lock:
+                state.data_store[key] = StoredValue(value=value, expiry_ms=expiry_ms)
+            expiry_ms = None
+        else:
+            raise ValueError(f"unsupported RDB value type {opcode}")
