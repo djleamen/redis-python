@@ -360,6 +360,13 @@ class ReplicationTests(ServerTestCase):
         waiter.read()
         self.eventually([b"y"], lambda: replica("LRANGE", "q", 0, -1))
 
+    def test_snapshot_has_a_checksum_that_redis_accepts(self):
+        # Real Redis exits if the last eight bytes are neither zero nor the right CRC-64.
+        self.master.send("PSYNC", "?", "-1")
+        self.assertTrue(self.master.read().startswith("FULLRESYNC"))
+        self.assertEqual(self.master.reader.readline(), b"$18\r\n")
+        self.assertEqual(self.master.reader.read(18), b"REDIS0009\xff" + bytes(8))
+
     def test_wait_counts_a_replica_that_joined_late(self):
         self.replica()
         self.master("SET", "a", "1")
