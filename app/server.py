@@ -4,39 +4,32 @@ Client connection handler and main server loop.
 
 import hashlib
 import os
+import re
 import socket
 import threading
-import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from . import state
-from .commands import execute_command
-from .lists import cmd_rpush, cmd_lpush, cmd_lrange, cmd_llen, cmd_lpop, cmd_blpop
-from .persistence import append_to_aof, replay_aof
-from .protocol import parse_resp_array
+from .blocking import remove_blocked_client, remove_blocked_reader
+from .execution import WRITE_COMMANDS, call_command, serve_blocked
+from .lists import parse_blpop_timeout
+from .models import BlockedClient, BlockedStreamReader
+from .persistence import open_aof, replay_aof
+from .protocol import WIRE_ENCODING, ProtocolError, try_parse_resp_command
 from .pubsub import cmd_publish, cmd_subscribe, cmd_unsubscribe
 from .rdb import load_rdb_file
 from .replication import (
     build_fullresync_payload,
     connect_to_master,
-    propagate_to_replicas,
     request_replica_acks,
 )
-from .streams import cmd_xadd, cmd_xread, cmd_xrange
+from .streams import build_stream_resp, parse_xread, query_streams
 from .utils import get_current_time_ms, parse_args
 
-_WRONGTYPE = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
 _WRONGPASS = "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
-_WRITE_CMDS = {"SET", "INCR", "SETBIT", "ZADD", "ZREM",
-               "GEOADD", "XADD", "RPUSH", "LPUSH"}
-_EXECUTE_CMDS = {
-    "PING", "ECHO", "GET", "INCR", "SETBIT", "GETBIT",
-    "ACL",
-    "ZADD", "ZRANK", "ZRANGE", "ZCARD", "ZSCORE", "ZREM",
-    "GEOADD", "GEOPOS", "GEODIST", "GEOSEARCH",
-}
-_NOTIFY_CMDS = {"INCR", "SETBIT", "ZADD", "ZREM", "GEOADD"}
+_NOT_IN_TRANSACTION = {"SUBSCRIBE", "UNSUBSCRIBE", "PSYNC", "REPLCONF", "WAIT"}
 _SUBSCRIBED_ALLOWED = {
     "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE",
     "PUNSUBSCRIBE", "PING", "QUIT", "RESET",
@@ -53,22 +46,6 @@ class _ClientCtx:
     is_subscribed_mode: bool = False
     is_authenticated: bool = field(
         default_factory=lambda: "nopass" in state.default_user_flags)
-
-
-def _notify_key_modified(key: str, modifier: socket.socket) -> None:
-    """
-    Mark all clients watching *key* (other than *modifier*) as dirty so that
-    their pending EXEC will be aborted.
-
-    :param key: The key that was just written.
-    :param modifier: The client performing the write (not marked dirty).
-    """
-    with state.watch_lock:
-        watchers = state.key_watchers.get(key)
-        if watchers:
-            for watcher in watchers:
-                if watcher is not modifier:
-                    state.watch_dirty[watcher] = True
 
 
 def _clear_watch_state(client: socket.socket, watched_keys: set) -> None:
@@ -91,6 +68,8 @@ def _clear_watch_state(client: socket.socket, watched_keys: set) -> None:
 
 
 def _handle_multi(ctx: "_ClientCtx") -> str:
+    if ctx.in_transaction:
+        return "-ERR MULTI calls can not be nested\r\n"
     ctx.in_transaction = True
     ctx.transaction_queue = []
     return "+OK\r\n"
@@ -99,20 +78,36 @@ def _handle_multi(ctx: "_ClientCtx") -> str:
 def _handle_exec(ctx: "_ClientCtx") -> str:
     if not ctx.in_transaction:
         return "-ERR EXEC without MULTI\r\n"
-    if state.watch_dirty.get(ctx.client, False):
-        response = "*-1\r\n"
-    else:
-        responses = []
-        for cmd in ctx.transaction_queue:
-            r = execute_command(cmd)
-            responses.append(r)
-            if cmd and len(cmd) >= 2 and cmd[0].upper() in _WRITE_CMDS:
-                _notify_key_modified(cmd[1], ctx.client)
-        response = f"*{len(responses)}\r\n" + "".join(responses)
-    ctx.in_transaction = False
-    ctx.transaction_queue = []
-    _clear_watch_state(ctx.client, ctx.watched_keys)
+    # Holding the lock throughout means no other client's command can run between
+    # the WATCH check and the queued commands, or in the middle of them.
+    with state.data_store_lock:
+        if state.watch_dirty.get(ctx.client, False):
+            response = "*-1\r\n"
+        else:
+            responses = [_run_queued(ctx, cmd) for cmd in ctx.transaction_queue]
+            for key in {c[1]: None for c in ctx.transaction_queue
+                        if len(c) > 1 and c[0].upper() in WRITE_COMMANDS}:
+                serve_blocked(key)
+            response = f"*{len(responses)}\r\n" + "".join(responses)
+        ctx.in_transaction = False
+        ctx.transaction_queue = []
+        _clear_watch_state(ctx.client, ctx.watched_keys)
     return response
+
+
+def _run_queued(ctx: "_ClientCtx", parts: List[str]) -> str:
+    """Run one command of a transaction; blocking commands do not wait here."""
+    command = parts[0].upper()
+    if command == "UNWATCH" and not ctx.in_transaction:
+        return "+OK\r\n"
+    if command == "PUBLISH" and len(parts) >= 3:
+        return cmd_publish(parts)
+    if command in _NOT_IN_TRANSACTION:
+        return f"-ERR {command} is not allowed in transactions\r\n"
+    response = _dispatch_info_cmds(ctx, parts, command)
+    if response is not None:
+        return response
+    return call_command(parts, wake_blocked=False)
 
 
 def _handle_discard(ctx: "_ClientCtx") -> str:
@@ -141,7 +136,7 @@ def _handle_auth(ctx: "_ClientCtx", parts: List[str]) -> str:
     if "nopass" in state.default_user_flags:
         ctx.is_authenticated = True
         return "+OK\r\n"
-    pw_hash = hashlib.sha256(password.encode()).hexdigest()
+    pw_hash = hashlib.sha256(password.encode(WIRE_ENCODING)).hexdigest()
     if pw_hash in state.default_user_passwords:
         ctx.is_authenticated = True
         return "+OK\r\n"
@@ -158,7 +153,7 @@ def _handle_info(parts: List[str]) -> str:
             info = (
                 f"role:{role}\r\n"
                 f"master_replid:{state.REPLICATION_ID}\r\n"
-                f"master_repl_offset:{state.REPLICATION_OFFSET}"
+                f"master_repl_offset:{state.master_offset}"
             )
         return f"${len(info)}\r\n{info}\r\n"
     return "$0\r\n\r\n"
@@ -183,13 +178,40 @@ def _handle_config_get(parts: List[str]) -> str:
     return "*0\r\n"
 
 
+def _compile_glob(pattern: str) -> Callable[[str], object]:
+    """Compile a Redis glob (``*``, ``?``, ``[abc]``, ``[^a]``, ``\\x``) into a matcher."""
+    regex = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        i += 1
+        if char == "*":
+            regex.append(".*")
+        elif char == "?":
+            regex.append(".")
+        elif char == "[" and (end := pattern.find("]", i + 1)) != -1:
+            negated = pattern[i] == "^"
+            members = re.sub(r"([\\\[\]^&~|])", r"\\\1", pattern[i + negated:end])
+            regex.append(f"[{'^' if negated else ''}{members}]")
+            i = end + 1
+        else:
+            if char == "\\" and i < len(pattern):
+                char = pattern[i]
+                i += 1
+            regex.append(re.escape(char))
+    try:
+        return re.compile("".join(regex), re.DOTALL).fullmatch
+    except re.error:  # e.g. a reversed range such as [z-a]
+        return pattern.__eq__
+
+
 def _handle_keys(parts: List[str]) -> str:
-    pattern = parts[1]
+    matches = _compile_glob(parts[1])
     with state.data_store_lock:
         matching = [
             k for k, v in state.data_store.items()
-            if (pattern == "*" or k == pattern)
-            and (not v.expiry_ms or get_current_time_ms() <= v.expiry_ms)
+            if matches(k)
+            and (v.expiry_ms is None or get_current_time_ms() < v.expiry_ms)
         ]
     response = f"*{len(matching)}\r\n"
     for k in matching:
@@ -204,6 +226,7 @@ def _handle_replconf(ctx: "_ClientCtx", parts: List[str]) -> str:
             with state.replica_connections_lock:
                 if ctx.client in state.replica_connections:
                     state.replica_ack_offsets[ctx.client] = ack_offset
+                    state.replica_ack_received.notify_all()
         except ValueError:
             pass
         return ""
@@ -221,7 +244,7 @@ def _dispatch_transaction_cmds(
         return _handle_discard(ctx)
     if command == "WATCH" and len(parts) >= 2:
         return _handle_watch(ctx, parts)
-    if command == "UNWATCH":
+    if command == "UNWATCH" and not ctx.in_transaction:
         _clear_watch_state(ctx.client, ctx.watched_keys)
         return "+OK\r\n"
     return None
@@ -243,64 +266,30 @@ def _dispatch_info_cmds(
     return None
 
 
-def _handle_execute_cmd(ctx: "_ClientCtx", parts: List[str]) -> str:
-    command = parts[0].upper()
-    response = execute_command(parts)
-    if command in _NOTIFY_CMDS and len(parts) >= 2:
-        _notify_key_modified(parts[1], ctx.client)
-    return response
+def _handle_psync(ctx: "_ClientCtx") -> str:
+    # Under the lock so that no write falls between the sync and registration.
+    with state.data_store_lock, state.replica_connections_lock:
+        ctx.client.sendall(build_fullresync_payload())
+        state.replica_connections.append(ctx.client)
+        state.replica_ack_offsets[ctx.client] = state.master_offset
+    ctx.is_replication_connection = True
+    return ""
 
 
-def _dispatch_replication_cmds(
-    ctx: "_ClientCtx", parts: List[str], command: str, input_str: str
+def _dispatch_connection_cmds(
+    ctx: "_ClientCtx", parts: List[str], command: str
 ) -> Optional[str]:
+    """Handle commands that depend on, or change, the state of the connection."""
     if command == "REPLCONF":
         return _handle_replconf(ctx, parts)
     if command == "PSYNC" and len(parts) >= 3:
-        ctx.client.send(build_fullresync_payload())
-        with state.replica_connections_lock:
-            state.replica_connections.append(ctx.client)
-            state.replica_ack_offsets[ctx.client] = 0
-        ctx.is_replication_connection = True
-        return ""
-    if command == "SET" and len(parts) >= 3:
-        response = execute_command(parts)
-        if not ctx.is_replication_connection:
-            propagate_to_replicas(input_str)
-            _notify_key_modified(parts[1], ctx.client)
-            if state.appendonly.lower() == "yes":
-                append_to_aof(parts)
-        return response
+        return _handle_psync(ctx)
     if command == "WAIT" and len(parts) >= 3:
         return _cmd_wait(parts)
-    return None
-
-
-def _dispatch_list_cmds(
-    ctx: "_ClientCtx", parts: List[str], command: str
-) -> Optional[str]:
-    if command == "RPUSH" and len(parts) >= 3:
-        _notify_key_modified(parts[1], ctx.client)
-        return cmd_rpush(parts)
-    if command == "LPUSH" and len(parts) >= 3:
-        _notify_key_modified(parts[1], ctx.client)
-        return cmd_lpush(parts)
-    if command == "LRANGE" and len(parts) >= 4:
-        return cmd_lrange(parts)
-    if command == "LLEN" and len(parts) >= 2:
-        return cmd_llen(parts)
-    if command == "LPOP" and len(parts) >= 2:
-        return cmd_lpop(parts) or ""
     if command == "BLPOP" and len(parts) >= 3:
-        return cmd_blpop(ctx.client, parts)
-    if command == "TYPE" and len(parts) >= 2:
-        return _cmd_type(parts)
-    return None
-
-
-def _dispatch_pubsub_stream_cmds(
-    ctx: "_ClientCtx", parts: List[str], command: str
-) -> Optional[str]:
+        return _blocking_blpop(parts)
+    if command == "XREAD" and len(parts) >= 4:
+        return _blocking_xread(parts)
     if command == "SUBSCRIBE" and len(parts) >= 2:
         cmd_subscribe(ctx.client, parts)
         ctx.is_subscribed_mode = True
@@ -310,19 +299,55 @@ def _dispatch_pubsub_stream_cmds(
         return ""
     if command == "PUBLISH" and len(parts) >= 3:
         return cmd_publish(parts)
-    if command == "XADD" and len(parts) >= 4:
-        response = cmd_xadd(parts)
-        if not response.startswith("-"):
-            _notify_key_modified(parts[1], ctx.client)
-        return response
-    if command == "XREAD" and len(parts) >= 4:
-        return cmd_xread(ctx.client, parts)
-    if command == "XRANGE" and len(parts) >= 4:
-        return cmd_xrange(parts)
     return None
 
 
-def _dispatch_command(ctx: "_ClientCtx", parts: List[str], input_str: str) -> str:
+def _blocking_blpop(parts: List[str]) -> str:
+    """Pop from the first non-empty list, waiting for one if necessary."""
+    # Checking the lists and joining the queue under one lock means a push
+    # cannot slip in between the two and leave this client waiting.
+    with state.data_store_lock:
+        response = call_command(parts)
+        if response != "*-1\r\n":
+            return response
+        blocked = BlockedClient(parts[1:-1], threading.Event(), [])
+        for key in dict.fromkeys(blocked.keys):
+            state.blocked_clients.setdefault(key, deque()).append(blocked)
+
+    blocked.event.wait(parse_blpop_timeout(parts) or None)
+    with state.data_store_lock:
+        if not blocked.result:
+            remove_blocked_client(blocked)
+            return "*-1\r\n"
+    key, element = blocked.result
+    return f"*2\r\n${len(key)}\r\n{key}\r\n${len(element)}\r\n{element}\r\n"
+
+
+def _blocking_xread(parts: List[str]) -> str:
+    """Read stream entries, waiting for new ones when BLOCK is given."""
+    with state.data_store_lock:
+        parsed = parse_xread(parts)
+        if isinstance(parsed, str):
+            return parsed
+        keys, ids, block_timeout = parsed
+        results = query_streams(keys, ids)
+        if results:
+            return build_stream_resp(results)
+        if block_timeout < 0:
+            return "*-1\r\n"
+        reader = BlockedStreamReader(keys, ids, threading.Event(), [])
+        for key in dict.fromkeys(keys):
+            state.blocked_stream_readers.setdefault(key, deque()).append(reader)
+
+    reader.event.wait(block_timeout / 1000.0 or None)
+    with state.data_store_lock:
+        if not reader.result:
+            remove_blocked_reader(reader)
+            return "*-1\r\n"
+    return build_stream_resp(reader.result[0])
+
+
+def _dispatch_command(ctx: "_ClientCtx", parts: List[str]) -> str:
     """Route a single command to the appropriate handler; return RESP response."""
     command = parts[0].upper()
     result = _dispatch_transaction_cmds(ctx, parts, command)
@@ -332,49 +357,29 @@ def _dispatch_command(ctx: "_ClientCtx", parts: List[str], input_str: str) -> st
         ctx.transaction_queue.append(parts)
         return "+QUEUED\r\n"
     result = _dispatch_info_cmds(ctx, parts, command)
-    if result is not None:
-        return result
-    result = _dispatch_replication_cmds(ctx, parts, command, input_str)
-    if result is not None:
-        return result
-    if command in _EXECUTE_CMDS:
-        return _handle_execute_cmd(ctx, parts)
-    result = _dispatch_list_cmds(ctx, parts, command)
-    if result is not None:
-        return result
-    result = _dispatch_pubsub_stream_cmds(ctx, parts, command)
-    if result is not None:
-        return result
-    return "-ERR unknown command\r\n"
+    if result is None:
+        result = _dispatch_connection_cmds(ctx, parts, command)
+    if result is None:
+        result = call_command(parts)
+    return result
 
 
-def _process_client_message(ctx: "_ClientCtx", buf: bytes) -> bool:
-    """
-    Parse and dispatch one message buffer from a client.
-
-    :returns: False if the connection should be closed, True otherwise.
-    """
-    if not buf:
-        return False
-    input_str = buf.decode("utf-8")
-    parts = parse_resp_array(input_str)
-    if not parts:
-        return True
+def _process_command(ctx: "_ClientCtx", parts: List[str]) -> None:
+    """Check that the client may run a command, then run it and send the reply."""
     command = parts[0].upper()
     if ctx.is_subscribed_mode and command not in _SUBSCRIBED_ALLOWED:
-        ctx.client.send(
+        ctx.client.sendall(
             f"-ERR Can't execute '{command.lower()}': only (P|S)SUBSCRIBE / "
             f"(P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed "
-            f"in this context\r\n".encode("utf-8")
+            f"in this context\r\n".encode(WIRE_ENCODING)
         )
-        return True
+        return
     if not ctx.is_authenticated and command not in {"AUTH", "HELLO", "QUIT", "RESET"}:
-        ctx.client.send(b"-NOAUTH Authentication required.\r\n")
-        return True
-    response = _dispatch_command(ctx, parts, input_str)
+        ctx.client.sendall(b"-NOAUTH Authentication required.\r\n")
+        return
+    response = _dispatch_command(ctx, parts)
     if response and not ctx.is_replication_connection:
-        ctx.client.send(response.encode("utf-8"))
-    return True
+        ctx.client.sendall(response.encode(WIRE_ENCODING))
 
 
 def _cleanup_client(client: socket.socket, ctx: "_ClientCtx") -> None:
@@ -405,42 +410,35 @@ def handle_client(client: socket.socket) -> None:
     """
     ctx = _ClientCtx(client=client)
 
+    buffer = bytearray()
+    try:
+        while chunk := client.recv(65536):
+            buffer += chunk
+            _process_buffer(ctx, buffer)
+    except ProtocolError as exc:
+        client.sendall(f"-ERR Protocol error: {exc}\r\n".encode(WIRE_ENCODING))
+    except OSError:
+        pass
+    finally:
+        _cleanup_client(client, ctx)
+
+
+def _process_buffer(ctx: "_ClientCtx", buffer: bytearray) -> None:
+    """
+    Run every complete command in *buffer*, leaving any partial one in place.
+
+    TCP is a byte stream: one ``recv`` may hold several commands, or only part
+    of one.
+    """
+    offset = 0
     while True:
-        try:
-            buf = client.recv(1024)
-            if not _process_client_message(ctx, buf):
-                break
-        except OSError:
+        parts, consumed = try_parse_resp_command(buffer, offset)
+        if consumed == 0:
             break
-
-    _cleanup_client(client, ctx)
-
-
-def _cmd_type(parts: List[str]) -> str:
-    """
-    Handle the TYPE command.
-
-    :param parts: Parsed RESP command tokens.
-    :returns: RESP-encoded type string (``+string``, ``+list``, ``+stream``, 
-    ``+zset``, or ``+none``).
-    """
-    key = parts[1]
-    with state.data_store_lock:
-        stored = state.data_store.get(key)
-        if stored is None:
-            return "+none\r\n"
-        if stored.value is not None:
-            if stored.expiry_ms and get_current_time_ms() > stored.expiry_ms:
-                del state.data_store[key]
-                return "+none\r\n"
-            return "+string\r\n"
-        if stored.list_value is not None:
-            return "+list\r\n"
-        if stored.stream is not None:
-            return "+stream\r\n"
-        if stored.sorted_set is not None:
-            return "+zset\r\n"
-        return "+none\r\n"
+        offset += consumed
+        if parts:
+            _process_command(ctx, parts)
+    del buffer[:offset]
 
 
 def _cmd_wait(parts: List[str]) -> str:
@@ -457,30 +455,18 @@ def _cmd_wait(parts: List[str]) -> str:
         return "-ERR value is not an integer or out of range\r\n"
 
     with state.replica_connections_lock:
-        replicas = list(state.replica_connections)
-        current_offset = state.master_offset
+        target_offset = state.last_write_offset
 
-    if not replicas:
-        return ":0\r\n"
-    if current_offset == 0:
-        return f":{len(replicas)}\r\n"
+        def count_acked() -> int:
+            return sum(o >= target_offset for o in state.replica_ack_offsets.values())
 
-    request_replica_acks(replicas)
-    deadline = time.time() + timeout_ms / 1000.0
-    acked = 0
-
-    while True:
-        with state.replica_connections_lock:
-            acked = sum(
-                1 for r in replicas
-                if r in state.replica_ack_offsets
-                and state.replica_ack_offsets[r] >= current_offset
+        if count_acked() < num_replicas:
+            request_replica_acks()
+            state.replica_ack_received.wait_for(
+                lambda: count_acked() >= num_replicas,
+                timeout=timeout_ms / 1000.0 if timeout_ms else None,
             )
-        if acked >= num_replicas or time.time() >= deadline:
-            break
-        time.sleep(0.01)
-
-    return f":{acked}\r\n"
+        return f":{count_acked()}\r\n"
 
 
 def _replay_aof_manifest(manifest_path: str, aof_dir: str) -> None:
@@ -508,7 +494,6 @@ def _setup_aof(
     os.makedirs(aof_dir, exist_ok=True)
     incr_aof = os.path.join(aof_dir, f"{appendfilename}.1.incr.aof")
     manifest_path = os.path.join(aof_dir, f"{appendfilename}.manifest")
-    state.aof_file_path = incr_aof
     if os.path.exists(manifest_path):
         _replay_aof_manifest(manifest_path, aof_dir)
     else:
@@ -516,6 +501,7 @@ def _setup_aof(
             open(incr_aof, "ab").close()
         with open(manifest_path, "w") as mf:
             mf.write(f"file {appendfilename}.1.incr.aof seq 1 type i\n")
+    open_aof(incr_aof)
 
 
 def main() -> None:
@@ -538,7 +524,7 @@ def main() -> None:
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind(("0.0.0.0", port))
-    server_socket.listen(5)
+    server_socket.listen(128)
 
     if master_host is not None and master_port is not None:
         threading.Thread(

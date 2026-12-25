@@ -2,18 +2,31 @@
 Stream command implementations: XADD, XREAD, XRANGE.
 """
 
-import socket
-import threading
-from collections import deque
-from typing import List
+from bisect import bisect_left, bisect_right
+from typing import List, Tuple
 
 from . import state
-from .blocking import unblock_waiting_stream_readers
-from .models import BlockedStreamReader, StoredValue, StreamEntry
+from .models import StoredValue, StreamEntry
 from .protocol import parse_stream_id
 from .utils import get_current_time_ms
 
 _WRONGTYPE = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+
+
+def _encode_entries(entries: List[StreamEntry]) -> str:
+    """Encode stream entries as a RESP array of ``[id, [field, value, ...]]``."""
+    resp = [f"*{len(entries)}\r\n"]
+    for entry in entries:
+        resp.append(f"*2\r\n${len(entry.id)}\r\n{entry.id}\r\n")
+        resp.append(f"*{len(entry.fields) * 2}\r\n")
+        for fk, fv in entry.fields.items():
+            resp.append(f"${len(fk)}\r\n{fk}\r\n${len(fv)}\r\n{fv}\r\n")
+    return "".join(resp)
+
+
+def _entry_id(entry: StreamEntry) -> Tuple[int, int]:
+    """Return an entry's ID as a comparable pair, for use as a bisect key."""
+    return parse_stream_id(entry.id, True)
 
 
 def build_stream_resp(stream_results: List) -> str:
@@ -25,16 +38,7 @@ def build_stream_resp(stream_results: List) -> str:
     """
     resp = [f"*{len(stream_results)}\r\n"]
     for key, entries in stream_results:
-        resp.append("*2\r\n")
-        resp.append(f"${len(key)}\r\n{key}\r\n")
-        resp.append(f"*{len(entries)}\r\n")
-        for entry in entries:
-            resp.append("*2\r\n")
-            resp.append(f"${len(entry.id)}\r\n{entry.id}\r\n")
-            resp.append(f"*{len(entry.fields) * 2}\r\n")
-            for fk, fv in entry.fields.items():
-                resp.append(f"${len(fk)}\r\n{fk}\r\n")
-                resp.append(f"${len(fv)}\r\n{fv}\r\n")
+        resp.append(f"*2\r\n${len(key)}\r\n{key}\r\n{_encode_entries(entries)}")
     return "".join(resp)
 
 
@@ -49,7 +53,7 @@ def resolve_stream_id(key: str, id_str: str) -> str:
     if id_str != "$":
         return id_str
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored and stored.stream:
             return stored.stream[-1].id
     return "0-0"
@@ -63,7 +67,8 @@ def _resolve_full_auto_id(key: str) -> tuple:
     millis_time = get_current_time_ms()
     seq_num = 0
     with state.data_store_lock:
-        entries = state.data_store[key].stream if key in state.data_store else None
+        stored = state.lookup(key)
+        entries = stored.stream if stored else None
         if entries:
             last_ms, last_seq = map(int, entries[-1].id.split("-"))
             if millis_time == last_ms:
@@ -76,7 +81,8 @@ def _resolve_full_auto_id(key: str) -> tuple:
 def _resolve_partial_auto_seq(key: str, millis_time: int) -> int:
     """Resolve a ``ms-*`` entry ID to its sequence number."""
     with state.data_store_lock:
-        entries = state.data_store[key].stream if key in state.data_store else None
+        stored = state.lookup(key)
+        entries = stored.stream if stored else None
         if entries:
             last_ms, last_seq = map(int, entries[-1].id.split("-"))
             if millis_time == last_ms:
@@ -121,7 +127,8 @@ def _append_stream_entry(
 ) -> str:
     """Validate entry ordering and insert into the stream. Returns RESP response."""
     with state.data_store_lock:
-        entries = state.data_store[key].stream if key in state.data_store else None
+        stored = state.lookup(key)
+        entries = stored.stream if stored else None
         if entries:
             last_ms, last_seq = map(int, entries[-1].id.split("-"))
             if millis_time < last_ms or (millis_time == last_ms and seq_num <= last_seq):
@@ -131,14 +138,13 @@ def _append_stream_entry(
                 )
 
         entry = StreamEntry(entry_id, fields)
-        if key not in state.data_store:
+        if stored is None:
             state.data_store[key] = StoredValue(stream=[entry])
-        elif state.data_store[key].stream is not None:
-            state.data_store[key].stream.append(entry)  # type: ignore[union-attr]
+        elif stored.stream is not None:
+            stored.stream.append(entry)
         else:
             return _WRONGTYPE
 
-    unblock_waiting_stream_readers(key)
     return f"${len(entry_id)}\r\n{entry_id}\r\n"
 
 
@@ -197,82 +203,60 @@ def _parse_xread_header(parts: List[str]):
     return block_timeout, streams_index
 
 
-def _query_streams(keys_list: List[str], ids: List[str]) -> list:
+def query_streams(keys_list: List[str], ids: List[str]) -> list:
     """Query each stream for entries strictly after the given IDs."""
     results = []
-    for k, start_id in zip(keys_list, ids):
-        start_ms, start_seq = parse_stream_id(start_id, True)
-        with state.data_store_lock:
-            stored = state.data_store.get(k)
+    with state.data_store_lock:
+        for key, start_id in zip(keys_list, ids):
+            stored = state.lookup(key)
             if stored is None or stored.stream is None:
                 continue
-            matches = [
-                e for e in stored.stream
-                for em, es in [map(int, e.id.split("-"))]
-                if (em, es) > (start_ms, start_seq)
-            ]
-        if matches:
-            results.append((k, matches))
+            after = parse_stream_id(start_id, True)
+            matches = stored.stream[bisect_right(stored.stream, after, key=_entry_id):]
+            if matches:
+                results.append((key, matches))
     return results
 
 
-def _block_and_wait_xread(
-    keys_list: List[str], ids: List[str], block_timeout: int
-):
-    """Register a blocking reader, wait for new stream data, and return results or None."""
-    reader = BlockedStreamReader(keys_list, ids, threading.Event(), [])
-    with state.blocked_stream_readers_lock:
-        for k in keys_list:
-            state.blocked_stream_readers.setdefault(k, deque()).append(reader)
-
-    if block_timeout > 0:
-        reader.event.wait(timeout=block_timeout / 1000.0)
-    else:
-        reader.event.wait()
-
-    with state.blocked_stream_readers_lock:
-        for k in keys_list:
-            if k in state.blocked_stream_readers:
-                new_q = deque(
-                    r for r in state.blocked_stream_readers[k] if r is not reader
-                )
-                if new_q:
-                    state.blocked_stream_readers[k] = new_q
-                else:
-                    del state.blocked_stream_readers[k]
-
-    return reader.result[0] if reader.result else None
-
-
-def cmd_xread(client: socket.socket, parts: List[str]) -> str:
+def parse_xread(parts: List[str]):
     """
-    Handle the XREAD command, optionally blocking until new entries arrive.
+    Parse an XREAD command, resolving ``$`` to each stream's current last ID.
 
-    :param client: Connected client socket (unused directly but kept for signature symmetry).
     :param parts: Parsed RESP command tokens.
-    :returns: RESP-encoded nested array of stream results, or ``*-1`` if no data.
+    :returns: ``(keys, ids, block_timeout_ms)``, where the timeout is ``-1`` for a
+        non-blocking read, or an error string.
     """
     parsed = _parse_xread_header(parts)
     if isinstance(parsed, str):
         return parsed
     block_timeout, streams_index = parsed
 
-    stream_count = (len(parts) - streams_index - 1) // 2
-    keys_list = [parts[streams_index + 1 + i] for i in range(stream_count)]
-    ids = [
-        resolve_stream_id(keys_list[i], parts[streams_index + 1 + stream_count + i])
-        for i in range(stream_count)
-    ]
+    args = parts[streams_index + 1:]
+    keys_list = args[:len(args) // 2]
+    ids = [resolve_stream_id(k, i) for k, i in zip(keys_list, args[len(args) // 2:])]
+    try:
+        for stream_id in ids:
+            parse_stream_id(stream_id, True)
+    except ValueError:
+        return _ERR_INVALID_ID
+    return keys_list, ids, block_timeout
 
-    stream_results = _query_streams(keys_list, ids)
 
-    if not stream_results and block_timeout >= 0:
-        stream_results = _block_and_wait_xread(keys_list, ids, block_timeout) or []
+def cmd_xread(parts: List[str]) -> str:
+    """
+    Handle the XREAD command without blocking.
 
-    if not stream_results:
-        return "*-1\r\n"
+    ``BLOCK`` is implemented by the server and, as in Redis, has no effect inside
+    a transaction.
 
-    return build_stream_resp(stream_results)
+    :param parts: Parsed RESP command tokens.
+    :returns: RESP-encoded nested array of stream results, or ``*-1`` if no data.
+    """
+    parsed = parse_xread(parts)
+    if isinstance(parsed, str):
+        return parsed
+    results = query_streams(parsed[0], parsed[1])
+    return build_stream_resp(results) if results else "*-1\r\n"
 
 
 def cmd_xrange(parts: List[str]) -> str:
@@ -283,35 +267,16 @@ def cmd_xrange(parts: List[str]) -> str:
     :returns: RESP-encoded nested array of matching stream entries.
     """
     key, start_id, end_id = parts[1], parts[2], parts[3]
+    try:
+        start, end = parse_stream_id(start_id, True), parse_stream_id(end_id, False)
+    except ValueError:
+        return _ERR_INVALID_ID
     with state.data_store_lock:
-        stored = state.data_store.get(key)
+        stored = state.lookup(key)
         if stored is None:
             return "*0\r\n"
         if stored.stream is None:
             return _WRONGTYPE
-        start_ms, start_seq = parse_stream_id(start_id, True)
-        end_ms, end_seq = parse_stream_id(end_id, False)
-        matches = []
-        for entry in stored.stream:
-            em, es = map(int, entry.id.split("-"))
-            in_range = False
-            if start_ms < em < end_ms:
-                in_range = True
-            elif em == start_ms == end_ms:
-                in_range = start_seq <= es <= end_seq
-            elif em == start_ms:
-                in_range = es >= start_seq
-            elif em == end_ms:
-                in_range = es <= end_seq
-            if in_range:
-                matches.append(entry)
-
-    resp = [f"*{len(matches)}\r\n"]
-    for entry in matches:
-        resp.append("*2\r\n")
-        resp.append(f"${len(entry.id)}\r\n{entry.id}\r\n")
-        resp.append(f"*{len(entry.fields) * 2}\r\n")
-        for fk, fv in entry.fields.items():
-            resp.append(f"${len(fk)}\r\n{fk}\r\n")
-            resp.append(f"${len(fv)}\r\n{fv}\r\n")
-    return "".join(resp)
+        first = bisect_left(stored.stream, start, key=_entry_id)
+        last = bisect_right(stored.stream, end, key=_entry_id)
+        return _encode_entries(stored.stream[first:last])

@@ -3,6 +3,7 @@ Data model definitions for the Redis server.
 """
 
 import threading
+from bisect import bisect_left, insort
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -19,7 +20,7 @@ class StoredValue:
     value: Optional[str] = None
     list_value: Optional[List[str]] = None
     stream: Optional[List["StreamEntry"]] = None
-    sorted_set: Optional[List["SortedSetEntry"]] = None
+    sorted_set: Optional["SortedSet"] = None
     expiry_ms: Optional[int] = None
 
 
@@ -35,41 +36,60 @@ class StreamEntry:
     fields: Dict[str, str]
 
 
-@dataclass
-class SortedSetEntry:
+class SortedSet:
     """
-    A member of a Redis sorted set with its associated floating-point score.
+    A Redis sorted set.
+
+    ``scores`` gives O(1) score lookups; ``entries`` holds ``(score, member)``
+    tuples in order, so ranks and insertion points are found by binary search.
     """
 
-    member: str
-    score: float
+    def __init__(self) -> None:
+        self.scores: Dict[str, float] = {}
+        self.entries: List[Tuple[float, str]] = []
 
-    def __lt__(self, other: "SortedSetEntry") -> bool:
-        if self.score != other.score:
-            return self.score < other.score
-        return self.member < other.member
+    def __len__(self) -> int:
+        return len(self.entries)
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SortedSetEntry):
-            return NotImplemented
-        return self.score == other.score and self.member == other.member
+    def add(self, member: str, score: float) -> bool:
+        """Insert or update *member*; return ``True`` if it was newly added."""
+        old_score = self.scores.get(member)
+        if old_score == score:
+            return False
+        if old_score is not None:
+            del self.entries[bisect_left(self.entries, (old_score, member))]
+        self.scores[member] = score
+        insort(self.entries, (score, member))
+        return old_score is None
 
-    def __hash__(self) -> int:
-        return hash(self.member)
+    def remove(self, member: str) -> bool:
+        """Remove *member*; return ``True`` if it was present."""
+        score = self.scores.pop(member, None)
+        if score is None:
+            return False
+        del self.entries[bisect_left(self.entries, (score, member))]
+        return True
+
+    def rank(self, member: str) -> Optional[int]:
+        """Return the zero-based position of *member*, or ``None`` if absent."""
+        score = self.scores.get(member)
+        return None if score is None else bisect_left(self.entries, (score, member))
 
 
-@dataclass
+@dataclass(eq=False)
 class BlockedClient:
     """
     State for a client blocked on ``BLPOP`` waiting for a list element.
+
+    ``result`` stays empty until the client is served ``[key, element]``.
     """
 
-    key: str
+    keys: List[str]
     event: threading.Event
-    result: List[Optional[str]]
+    result: List[str]
 
 
-@dataclass
+@dataclass(eq=False)
 class BlockedStreamReader:
     """
     State for a client blocked on ``XREAD BLOCK`` waiting for new stream entries.
@@ -78,4 +98,4 @@ class BlockedStreamReader:
     keys: List[str]
     ids: List[str]
     event: threading.Event
-    result: List[Optional[List[Tuple[str, List[StreamEntry]]]]]
+    result: List[List[Tuple[str, List[StreamEntry]]]]

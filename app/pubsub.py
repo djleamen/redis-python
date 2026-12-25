@@ -6,6 +6,7 @@ import socket
 from typing import List
 
 from . import state
+from .protocol import WIRE_ENCODING
 
 
 def cmd_publish(parts: List[str]) -> str:
@@ -24,10 +25,10 @@ def cmd_publish(parts: List[str]) -> str:
                 f"*3\r\n$7\r\nmessage\r\n"
                 f"${len(channel)}\r\n{channel}\r\n"
                 f"${len(message)}\r\n{message}\r\n"
-            ).encode("utf-8")
+            ).encode(WIRE_ENCODING)
             for sub in state.channel_subscribers[channel]:
                 try:
-                    sub.send(msg)
+                    sub.sendall(msg)
                 except (socket.error, OSError):
                     pass
     return f":{count}\r\n"
@@ -47,9 +48,9 @@ def cmd_subscribe(client: socket.socket, parts: List[str]) -> None:
             state.channel_subscribers.setdefault(channel, set()).add(client)
             state.client_subscriptions[client].add(channel)
             count = len(state.client_subscriptions[client])
-            client.send(
+            client.sendall(
                 f"*3\r\n$9\r\nsubscribe\r\n"
-                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
+                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode(WIRE_ENCODING)
             )
 
 
@@ -70,9 +71,9 @@ def cmd_unsubscribe(client: socket.socket, parts: List[str]) -> bool:
             if client in state.client_subscriptions:
                 state.client_subscriptions[client].discard(channel)
             count = len(state.client_subscriptions.get(client, set()))
-            client.send(
+            client.sendall(
                 f"*3\r\n$11\r\nunsubscribe\r\n"
-                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode("utf-8")
+                f"${len(channel)}\r\n{channel}\r\n:{count}\r\n".encode(WIRE_ENCODING)
             )
         still_subscribed = bool(state.client_subscriptions.get(client))
         if not still_subscribed and client in state.client_subscriptions:

@@ -1,69 +1,65 @@
 """
-Helpers for unblocking clients waiting on list or stream operations.
+Helpers for serving clients blocked on list or stream operations.
+
+Every function here must be called with ``state.data_store_lock`` held.
 """
 
-
 from . import state
-from .protocol import parse_stream_id
+from .streams import query_streams
 
 
-def unblock_waiting_clients(key: str) -> None:
+def serve_blocked_list_clients(key: str) -> int:
     """
-    Signal the next blocked ``BLPOP`` client for *key* if an element is available.
+    Hand elements of the list at *key* to clients blocked on it, oldest first.
 
     :param key: The list key that may have new elements.
+    :returns: Number of elements popped, so the caller can replicate them.
     """
-    with state.blocked_clients_lock:
-        while key in state.blocked_clients and state.blocked_clients[key]:
-            with state.data_store_lock:
-                stored = state.data_store.get(key)
-                list_value = stored.list_value if stored else None
-                if list_value:
-                    blocked = state.blocked_clients[key].popleft()
-                    blocked.result.append(list_value.pop(0))
-                    blocked.event.set()
-                    if not state.blocked_clients[key]:
-                        del state.blocked_clients[key]
-                else:
-                    break
+    served = 0
+    waiting = state.blocked_clients.get(key)
+    while waiting:
+        stored = state.lookup(key)
+        if stored is None or not stored.list_value:
+            break
+        blocked = waiting[0]
+        remove_blocked_client(blocked)
+        blocked.result.extend((key, stored.list_value.pop(0)))
+        blocked.event.set()
+        served += 1
+        if not stored.list_value:
+            del state.data_store[key]
+    return served
 
 
-def _get_stream_entries_after(stream_key: str, start_id: str) -> list:
-    """Return entries in *stream_key* whose ID is strictly greater than *start_id*."""
-    with state.data_store_lock:
-        stored = state.data_store.get(stream_key)
-        if stored is None or stored.stream is None:
-            return []
-        start_ms, start_seq = parse_stream_id(start_id, True)
-        matches = []
-        for entry in stored.stream:
-            id_parts = entry.id.split("-")
-            em, es = int(id_parts[0]), int(id_parts[1])
-            if (em, es) > (start_ms, start_seq):
-                matches.append(entry)
-        return matches
+def remove_blocked_client(blocked) -> None:
+    """Remove *blocked* from the waiting queue of every key it is blocked on."""
+    for key in set(blocked.keys):
+        waiting = state.blocked_clients.get(key)
+        if waiting and blocked in waiting:
+            waiting.remove(blocked)
+            if not waiting:
+                del state.blocked_clients[key]
 
 
-def unblock_waiting_stream_readers(key: str) -> None:
+def serve_blocked_stream_readers(key: str) -> None:
     """
     Notify all ``XREAD BLOCK`` clients waiting on *key* that new entries exist.
 
     :param key: The stream key that may have new entries.
     """
-    with state.blocked_stream_readers_lock:
-        if key not in state.blocked_stream_readers or not state.blocked_stream_readers[key]:
-            return
-        readers = list(state.blocked_stream_readers[key])
-        state.blocked_stream_readers[key].clear()
-        del state.blocked_stream_readers[key]
-
-    for reader in readers:
-        results = []
-        for i, stream_key in enumerate(reader.keys):
-            matches = _get_stream_entries_after(stream_key, reader.ids[i])
-            if matches:
-                results.append((stream_key, matches))
-
+    for reader in list(state.blocked_stream_readers.get(key, ())):
+        results = query_streams(reader.keys, reader.ids)
         if results:
+            remove_blocked_reader(reader)
             reader.result.append(results)
             reader.event.set()
+
+
+def remove_blocked_reader(reader) -> None:
+    """Remove *reader* from the waiting queue of every stream it is blocked on."""
+    for key in set(reader.keys):
+        waiting = state.blocked_stream_readers.get(key)
+        if waiting and reader in waiting:
+            waiting.remove(reader)
+            if not waiting:
+                del state.blocked_stream_readers[key]
