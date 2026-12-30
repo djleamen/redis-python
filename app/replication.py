@@ -2,7 +2,6 @@
 Master-replica replication: handshake, command propagation, and forwarding.
 """
 
-import base64
 import socket
 import sys
 from typing import List
@@ -10,7 +9,8 @@ from typing import List
 from . import state
 from .protocol import WIRE_ENCODING, encode_command, try_parse_resp_command
 
-_EMPTY_RDB_B64 = "UkVESVMwMDA5/2NhMOXkSGD0"
+# A snapshot without keys. A checksum of 0 tells Redis not to verify it.
+_EMPTY_RDB = b"REDIS0009\xff" + bytes(8)
 
 
 def propagate_to_replicas(parts: List[str]) -> None:
@@ -58,9 +58,8 @@ def build_fullresync_payload() -> bytes:
     :returns: Byte string containing the ``+FULLRESYNC`` response and empty RDB dump.
     """
     fullresync = f"+FULLRESYNC {state.REPLICATION_ID} {state.master_offset}\r\n"
-    rdb_data = base64.b64decode(_EMPTY_RDB_B64)
-    rdb_header = f"${len(rdb_data)}\r\n"
-    return fullresync.encode("utf-8") + rdb_header.encode("utf-8") + rdb_data
+    rdb_header = f"${len(_EMPTY_RDB)}\r\n"
+    return fullresync.encode("utf-8") + rdb_header.encode("utf-8") + _EMPTY_RDB
 
 
 def process_replicated_command(
